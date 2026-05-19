@@ -179,6 +179,7 @@ from rotkehlchen.api.v1.wallet_resources import (
     PrepareNativeTransferResource,
     PrepareTokenTransferResource,
 )
+from rotkehlchen.api.v1.beanapp_resources import BeanappWalletEventsResource
 from rotkehlchen.api.websockets.notifier import RotkiNotifier, RotkiWSApp
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.version_check import get_current_version
@@ -193,6 +194,7 @@ URLS = list[
 # higher `client_max_body_size`. The default cap is 1 MiB and applies to every
 # path not listed there.
 URLS_V1: URLS = [
+    ('/beanapp/v1/wallet-events', BeanappWalletEventsResource),
     ('/users', UsersResource),
     ('/watchers', WatchersResource),
     ('/users/<string:name>', UsersByNameResource),
