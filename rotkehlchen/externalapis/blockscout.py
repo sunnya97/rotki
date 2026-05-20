@@ -52,6 +52,7 @@ BLOCKSCOUT_PRO_API_BASE_URL = 'https://api.blockscout.com'
 BLOCKSCOUT_RATE_LIMIT_RPS: Final = 10.0
 BLOCKSCOUT_RATE_LIMIT_BURST: Final = 20
 AUTOSCOUT_INSTANCES: Final[dict[ChainID, str]] = {  # self launched instances by chains. Not in the PRO apis  # noqa: E501
+    ChainID.BASE: 'https://base.blockscout.com',
     ChainID.HYPERLIQUID: 'https://www.hyperscan.com',
 }
 

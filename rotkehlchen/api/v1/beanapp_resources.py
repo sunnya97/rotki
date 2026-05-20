@@ -8,7 +8,12 @@ from flask import Response, request
 
 from rotkehlchen.api.rest import make_response_from_dict
 from rotkehlchen.api.v1.common_resources import BaseMethodView
-from rotkehlchen.api.services.beanapp import BeanappWalletEventsService, BeanappWalletRequest
+from rotkehlchen.api.services.beanapp import (
+    BeanappWalletEventsService,
+    BeanappWalletRequest,
+    default_from_timestamp,
+)
+from rotkehlchen.types import Timestamp
 
 
 class BeanappAuthMixin:
@@ -34,12 +39,16 @@ class BeanappAuthMixin:
     @staticmethod
     def _wallet_request_from_body() -> BeanappWalletRequest:
         body: dict[str, Any] = request.get_json(silent=True) or {}
+        from_timestamp = body.get('from_timestamp')
         return BeanappWalletRequest(
             chain=str(body['chain']),
             address=str(body['address']),
             label=body.get('label'),
             limit=max(1, min(int(body.get('limit', 50)), 500)),
             sync=bool(body.get('sync', True)),
+            from_timestamp=Timestamp(
+                int(from_timestamp) if from_timestamp is not None else default_from_timestamp(),
+            ),
         )
 
 

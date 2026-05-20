@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
+import os
 from uuid import uuid4
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +49,7 @@ class BeanappWalletRequest:
     label: str | None
     limit: int
     sync: bool
+    from_timestamp: Timestamp
 
 
 @dataclass
@@ -86,7 +88,12 @@ class BeanappWalletEventsService:
         warnings: list[str] = []
 
         if request.sync:
-            warnings.extend(self._sync_wallet(blockchain=blockchain, address=address, label=request.label))
+            warnings.extend(self._sync_wallet(
+                blockchain=blockchain,
+                address=address,
+                label=request.label,
+                from_timestamp=request.from_timestamp,
+            ))
 
         events = self._events_for(blockchain=blockchain, address=address, limit=request.limit)
         return _ok_result({
@@ -128,6 +135,7 @@ class BeanappWalletEventsService:
                 blockchain=blockchain,
                 address=address,
                 label=request.label,
+                from_timestamp=request.from_timestamp,
                 job=job,
             )
             job.progress = 'loading normalized events'
@@ -153,16 +161,19 @@ class BeanappWalletEventsService:
         blockchain: SupportedBlockchain,
         address: str,
         label: str | None,
+        from_timestamp: Timestamp,
         job: BeanappSyncJob | None = None,
     ) -> list[str]:
         warnings: list[str] = []
+        if from_timestamp > Timestamp(0):
+            warnings.append(f'rotki sync limited to events since timestamp {from_timestamp}')
         try:
             self._ensure_account(blockchain=blockchain, address=address, label=label)
             self.rotkehlchen.chains_aggregator.get_chain_manager(
                 blockchain=blockchain,
             ).query_transactions(
                 addresses=[address],
-                from_timestamp=Timestamp(0),
+                from_timestamp=from_timestamp,
                 to_timestamp=Timestamp(ts_now()),
             )
         except (InputError, RemoteError, TagConstraintError, AttributeError) as exc:
@@ -296,6 +307,20 @@ def _ok_result(result: Any, status_code: HTTPStatus = HTTPStatus.OK) -> dict[str
 
 def _utc_now() -> str:
     return datetime.now(tz=timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+
+
+def default_from_timestamp() -> Timestamp:
+    try:
+        lookback_days = int(
+            os.environ.get('BEANAPP_ROTKI_LOOKBACK_DAYS') or
+            os.environ.get('ROTKI_SYNC_LOOKBACK_DAYS') or
+            '0',
+        )
+    except ValueError:
+        lookback_days = 0
+    if lookback_days <= 0:
+        return Timestamp(0)
+    return Timestamp(max(0, ts_now() - lookback_days * 86400))
 
 
 def _normalize_group(rows: list[Any]) -> dict[str, Any]:
