@@ -11,34 +11,45 @@ from rotkehlchen.api.v1.common_resources import BaseMethodView
 from rotkehlchen.api.services.beanapp import BeanappWalletEventsService, BeanappWalletRequest
 
 
-class BeanappWalletEventsResource(BaseMethodView):
-    def post(self) -> Response:
+class BeanappAuthMixin:
+    def _auth_error(self) -> dict[str, Any] | None:
         token = os.environ.get('BEANAPP_ROTKI_TOKEN')
         if token:
             provided = request.headers.get('Authorization', '')
             if provided != f'Bearer {token}':
-                return make_response_from_dict({
+                return {
                     'result': None,
                     'message': 'Invalid Beanapp sidecar token',
                     'status_code': HTTPStatus.UNAUTHORIZED,
-                })
+                }
 
         if self.rest_api.rotkehlchen.user_is_logged_in is False:
-            return make_response_from_dict({
+            return {
                 'result': None,
                 'message': 'No rotki user is currently logged in',
                 'status_code': HTTPStatus.CONFLICT,
-            })
+            }
+        return None
 
+    @staticmethod
+    def _wallet_request_from_body() -> BeanappWalletRequest:
         body: dict[str, Any] = request.get_json(silent=True) or {}
+        return BeanappWalletRequest(
+            chain=str(body['chain']),
+            address=str(body['address']),
+            label=body.get('label'),
+            limit=max(1, min(int(body.get('limit', 50)), 500)),
+            sync=bool(body.get('sync', True)),
+        )
+
+
+class BeanappWalletEventsResource(BeanappAuthMixin, BaseMethodView):
+    def post(self) -> Response:
+        if (auth_error := self._auth_error()) is not None:
+            return make_response_from_dict(auth_error)
+
         try:
-            wallet_request = BeanappWalletRequest(
-                chain=str(body['chain']),
-                address=str(body['address']),
-                label=body.get('label'),
-                limit=max(1, min(int(body.get('limit', 50)), 500)),
-                sync=bool(body.get('sync', True)),
-            )
+            wallet_request = self._wallet_request_from_body()
         except (KeyError, TypeError, ValueError) as exc:
             return make_response_from_dict({
                 'result': None,
@@ -56,3 +67,38 @@ class BeanappWalletEventsResource(BaseMethodView):
                 'message': f'{type(exc).__name__}: {exc!s}',
                 'status_code': HTTPStatus.BAD_GATEWAY,
             })
+
+
+class BeanappWalletSyncResource(BeanappAuthMixin, BaseMethodView):
+    def post(self) -> Response:
+        if (auth_error := self._auth_error()) is not None:
+            return make_response_from_dict(auth_error)
+
+        try:
+            wallet_request = self._wallet_request_from_body()
+        except (KeyError, TypeError, ValueError) as exc:
+            return make_response_from_dict({
+                'result': None,
+                'message': f'Invalid Beanapp wallet request: {exc!s}',
+                'status_code': HTTPStatus.BAD_REQUEST,
+            })
+
+        try:
+            return make_response_from_dict(
+                BeanappWalletEventsService(self.rest_api.rotkehlchen).start_wallet_sync(wallet_request),
+            )
+        except Exception as exc:
+            return make_response_from_dict({
+                'result': None,
+                'message': f'{type(exc).__name__}: {exc!s}',
+                'status_code': HTTPStatus.BAD_GATEWAY,
+            })
+
+
+class BeanappWalletSyncStatusResource(BeanappAuthMixin, BaseMethodView):
+    def get(self, job_id: str) -> Response:
+        if (auth_error := self._auth_error()) is not None:
+            return make_response_from_dict(auth_error)
+        return make_response_from_dict(
+            BeanappWalletEventsService(self.rest_api.rotkehlchen).wallet_sync_status(job_id),
+        )

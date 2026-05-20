@@ -5,12 +5,17 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
+from uuid import uuid4
 from typing import TYPE_CHECKING, Any
 
+import gevent
 from eth_utils import to_checksum_address
 
+from rotkehlchen.api.services.transactions import TransactionsService
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.accounts import SingleBlockchainAccountData
+from rotkehlchen.chain.evm.types import EvmAccount
+from rotkehlchen.db.filtering import EvmTransactionsFilterQuery
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
 from rotkehlchen.errors.misc import InputError, RemoteError, TagConstraintError
 from rotkehlchen.types import Location, SupportedBlockchain, Timestamp
@@ -45,6 +50,32 @@ class BeanappWalletRequest:
     sync: bool
 
 
+@dataclass
+class BeanappSyncJob:
+    job_id: str
+    status: str
+    request: BeanappWalletRequest
+    started_at: str
+    completed_at: str | None = None
+    progress: str = 'queued'
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+    def serialize(self) -> dict[str, Any]:
+        return {
+            'job_id': self.job_id,
+            'status': self.status,
+            'started_at': self.started_at,
+            'completed_at': self.completed_at,
+            'progress': self.progress,
+            'result': self.result,
+            'error': self.error,
+        }
+
+
+_SYNC_JOBS: dict[str, BeanappSyncJob] = {}
+
+
 class BeanappWalletEventsService:
     def __init__(self, rotkehlchen: 'Rotkehlchen') -> None:
         self.rotkehlchen = rotkehlchen
@@ -55,36 +86,121 @@ class BeanappWalletEventsService:
         warnings: list[str] = []
 
         if request.sync:
-            try:
-                self._ensure_account(blockchain=blockchain, address=address, label=request.label)
-                self.rotkehlchen.chains_aggregator.get_chain_manager(
-                    blockchain=blockchain,
-                ).query_transactions(
-                    addresses=[address],
-                    from_timestamp=Timestamp(0),
-                    to_timestamp=Timestamp(ts_now()),
-                )
-            except (InputError, RemoteError, TagConstraintError, AttributeError) as exc:
-                warnings.append(f'{type(exc).__name__}: {exc!s}')
+            warnings.extend(self._sync_wallet(blockchain=blockchain, address=address, label=request.label))
 
-        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
-            events = _query_wallet_events(
-                cursor=cursor,
-                location=Location.from_chain(blockchain),
+        events = self._events_for(blockchain=blockchain, address=address, limit=request.limit)
+        return _ok_result({
+            'events': events,
+            'warnings': warnings,
+            'chain': request.chain,
+            'address': address,
+        })
+
+    def start_wallet_sync(self, request: BeanappWalletRequest) -> dict[str, Any]:
+        job = BeanappSyncJob(
+            job_id=f'beanapp_{uuid4().hex}',
+            status='queued',
+            request=request,
+            started_at=_utc_now(),
+        )
+        _SYNC_JOBS[job.job_id] = job
+        gevent.spawn(self._run_wallet_sync_job, job)
+        return _ok_result(job.serialize(), status_code=HTTPStatus.ACCEPTED)
+
+    def wallet_sync_status(self, job_id: str) -> dict[str, Any]:
+        job = _SYNC_JOBS.get(job_id)
+        if job is None:
+            return {
+                'result': None,
+                'message': f'Unknown Beanapp sync job {job_id}',
+                'status_code': HTTPStatus.NOT_FOUND,
+            }
+        return _ok_result(job.serialize())
+
+    def _run_wallet_sync_job(self, job: BeanappSyncJob) -> None:
+        job.status = 'running'
+        job.progress = 'syncing wallet transactions'
+        try:
+            request = job.request
+            blockchain = _blockchain(request.chain)
+            address = to_checksum_address(request.address)
+            warnings = self._sync_wallet(
+                blockchain=blockchain,
                 address=address,
-                limit=request.limit,
+                label=request.label,
+                job=job,
             )
-
-        return {
-            'result': {
+            job.progress = 'loading normalized events'
+            events = self._events_for(blockchain=blockchain, address=address, limit=request.limit)
+            job.result = {
                 'events': events,
                 'warnings': warnings,
                 'chain': request.chain,
                 'address': address,
-            },
-            'message': '',
-            'status_code': HTTPStatus.OK,
-        }
+            }
+            job.status = 'succeeded'
+            job.progress = 'complete'
+        except Exception as exc:
+            job.status = 'failed'
+            job.error = f'{type(exc).__name__}: {exc!s}'
+            job.progress = 'failed'
+        finally:
+            job.completed_at = _utc_now()
+
+    def _sync_wallet(
+        self,
+        *,
+        blockchain: SupportedBlockchain,
+        address: str,
+        label: str | None,
+        job: BeanappSyncJob | None = None,
+    ) -> list[str]:
+        warnings: list[str] = []
+        try:
+            self._ensure_account(blockchain=blockchain, address=address, label=label)
+            self.rotkehlchen.chains_aggregator.get_chain_manager(
+                blockchain=blockchain,
+            ).query_transactions(
+                addresses=[address],
+                from_timestamp=Timestamp(0),
+                to_timestamp=Timestamp(ts_now()),
+            )
+        except (InputError, RemoteError, TagConstraintError, AttributeError) as exc:
+            warnings.append(f'transaction query: {type(exc).__name__}: {exc!s}')
+
+        total_transactions = _evm_transaction_count(self.rotkehlchen, blockchain, address)
+        if total_transactions == 0:
+            warnings.append(
+                f'rotki did not discover raw {blockchain.serialize()} transactions for this address',
+            )
+
+        if job is not None:
+            job.progress = 'decoding wallet transactions'
+        try:
+            response = TransactionsService(self.rotkehlchen).decode_transactions(
+                chain=blockchain,
+                force_redecode=False,
+            )
+            if response.get('message'):
+                warnings.append(f"decode: {response['message']}")
+        except (InputError, RemoteError, AttributeError) as exc:
+            warnings.append(f'decode: {type(exc).__name__}: {exc!s}')
+        return warnings
+
+    def _events_for(
+        self,
+        *,
+        blockchain: SupportedBlockchain,
+        address: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            return _query_wallet_events(
+                cursor=cursor,
+                location=Location.from_chain(blockchain),
+                address=address,
+                limit=limit,
+            )
 
     def _ensure_account(
             self,
@@ -151,6 +267,35 @@ def _query_wallet_events(
             break
         events.append(_normalize_group(group_rows))
     return events
+
+
+def _evm_transaction_count(
+        rotkehlchen: 'Rotkehlchen',
+        blockchain: SupportedBlockchain,
+        address: str,
+) -> int:
+    if not blockchain.is_evm():
+        return 0
+    query, bindings = EvmTransactionsFilterQuery.make(
+        accounts=[EvmAccount(address=address)],
+        chain_id=blockchain.to_chain_id(),
+    ).prepare(with_pagination=False)
+    query = 'SELECT COUNT(DISTINCT evm_transactions.tx_hash) FROM evm_transactions ' + query
+    with rotkehlchen.data.db.conn.read_ctx() as cursor:
+        cursor.execute(query, bindings)
+        return cursor.fetchone()[0]
+
+
+def _ok_result(result: Any, status_code: HTTPStatus = HTTPStatus.OK) -> dict[str, Any]:
+    return {
+        'result': result,
+        'message': '',
+        'status_code': status_code,
+    }
+
+
+def _utc_now() -> str:
+    return datetime.now(tz=timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
 def _normalize_group(rows: list[Any]) -> dict[str, Any]:

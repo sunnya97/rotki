@@ -179,7 +179,11 @@ from rotkehlchen.api.v1.wallet_resources import (
     PrepareNativeTransferResource,
     PrepareTokenTransferResource,
 )
-from rotkehlchen.api.v1.beanapp_resources import BeanappWalletEventsResource
+from rotkehlchen.api.v1.beanapp_resources import (
+    BeanappWalletEventsResource,
+    BeanappWalletSyncResource,
+    BeanappWalletSyncStatusResource,
+)
 from rotkehlchen.api.websockets.notifier import RotkiNotifier, RotkiWSApp
 from rotkehlchen.logging import RotkehlchenLogsAdapter
 from rotkehlchen.utils.version_check import get_current_version
@@ -195,6 +199,8 @@ URLS = list[
 # path not listed there.
 URLS_V1: URLS = [
     ('/beanapp/v1/wallet-events', BeanappWalletEventsResource),
+    ('/beanapp/v1/wallet-sync', BeanappWalletSyncResource),
+    ('/beanapp/v1/wallet-sync/<string:job_id>', BeanappWalletSyncStatusResource),
     ('/users', UsersResource),
     ('/watchers', WatchersResource),
     ('/users/<string:name>', UsersByNameResource),
