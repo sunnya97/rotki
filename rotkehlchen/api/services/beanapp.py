@@ -64,11 +64,21 @@ class BeanappWalletRequest:
     from_timestamp: Timestamp
 
 
+@dataclass(frozen=True)
+class BeanappExchangeRequest:
+    exchange_id: str
+    exchange_name: str | None
+    label: str | None
+    limit: int
+    sync: bool
+    from_timestamp: Timestamp
+
+
 @dataclass
 class BeanappSyncJob:
     job_id: str
     status: str
-    request: BeanappWalletRequest
+    request: BeanappWalletRequest | BeanappExchangeRequest
     started_at: str
     completed_at: str | None = None
     progress: str = 'queued'
@@ -348,6 +358,99 @@ class BeanappWalletEventsService:
         )
 
 
+class BeanappExchangeEventsService:
+    def __init__(self, rotkehlchen: 'Rotkehlchen') -> None:
+        self.rotkehlchen = rotkehlchen
+
+    def exchange_events(self, request: BeanappExchangeRequest) -> dict[str, Any]:
+        location = _exchange_location(request.exchange_id)
+        warnings: list[str] = []
+        if request.sync:
+            warnings.extend(self._sync_exchange(location=location, request=request))
+        with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+            events = _query_exchange_events(
+                cursor=cursor,
+                location=location,
+                exchange_name=request.exchange_name,
+                limit=request.limit,
+            )
+        return _ok_result({
+            'events': events,
+            'warnings': warnings,
+            'exchange_id': location.serialize(),
+            'exchange_name': request.exchange_name,
+        })
+
+    def start_exchange_sync(self, request: BeanappExchangeRequest) -> dict[str, Any]:
+        job = BeanappSyncJob(
+            job_id=f'beanapp_exchange_{uuid4().hex}',
+            status='queued',
+            request=request,
+            started_at=_utc_now(),
+        )
+        _SYNC_JOBS[job.job_id] = job
+        gevent.spawn(self._run_exchange_sync_job, job)
+        return _ok_result(job.serialize(), status_code=HTTPStatus.ACCEPTED)
+
+    def exchange_sync_status(self, job_id: str) -> dict[str, Any]:
+        job = _SYNC_JOBS.get(job_id)
+        if job is None:
+            return {
+                'result': None,
+                'message': f'Unknown Beanapp exchange sync job {job_id}',
+                'status_code': HTTPStatus.NOT_FOUND,
+            }
+        return _ok_result(job.serialize())
+
+    def _run_exchange_sync_job(self, job: BeanappSyncJob) -> None:
+        job.status = 'running'
+        job.progress = 'syncing exchange history'
+        try:
+            request = job.request
+            if not isinstance(request, BeanappExchangeRequest):
+                raise TypeError('exchange sync job received wallet request')
+            location = _exchange_location(request.exchange_id)
+            warnings = self._sync_exchange(location=location, request=request)
+            job.progress = 'loading normalized exchange events'
+            with self.rotkehlchen.data.db.conn.read_ctx() as cursor:
+                events = _query_exchange_events(
+                    cursor=cursor,
+                    location=location,
+                    exchange_name=request.exchange_name,
+                    limit=request.limit,
+                )
+            job.result = {
+                'events': events,
+                'warnings': warnings,
+                'exchange_id': location.serialize(),
+                'exchange_name': request.exchange_name,
+            }
+            job.status = 'succeeded'
+            job.progress = 'complete'
+        except Exception as exc:
+            job.status = 'failed'
+            job.error = f'{type(exc).__name__}: {exc!s}'
+            job.progress = 'failed'
+        finally:
+            job.completed_at = _utc_now()
+
+    def _sync_exchange(
+        self,
+        *,
+        location: Location,
+        request: BeanappExchangeRequest,
+    ) -> list[str]:
+        warnings: list[str] = []
+        try:
+            self.rotkehlchen.exchange_manager.query_exchange_history_events(
+                location=location,
+                name=request.exchange_name,
+            )
+        except (InputError, RemoteError, AttributeError) as exc:
+            warnings.append(f'exchange history query: {type(exc).__name__}: {exc!s}')
+        return warnings
+
+
 def _query_wallet_events(
     *,
     cursor: 'DBCursor',
@@ -416,6 +519,77 @@ def _query_wallet_events(
     return events
 
 
+def _query_exchange_events(
+    *,
+    cursor: 'DBCursor',
+    location: Location,
+    exchange_name: str | None,
+    limit: int,
+) -> list[dict[str, Any]]:
+    where = ['H.location = ?', 'H.ignored = 0']
+    bindings: list[Any] = [location.serialize_for_db()]
+    if exchange_name:
+        where.append('(H.location_label IS NULL OR lower(H.location_label) = lower(?))')
+        bindings.append(exchange_name)
+    bindings.append(max(limit * 8, limit))
+    raw_rows = cursor.execute(
+        f"""
+        SELECT
+            H.identifier,
+            H.group_identifier,
+            H.sequence_index,
+            H.timestamp,
+            H.location,
+            H.location_label,
+            H.asset,
+            H.amount,
+            H.notes,
+            H.type,
+            H.subtype,
+            H.extra_data,
+            NULL AS tx_ref,
+            NULL AS counterparty,
+            NULL AS address
+        FROM history_events H
+        WHERE {' AND '.join(where)}
+        ORDER BY H.timestamp DESC, H.group_identifier ASC, H.sequence_index ASC
+        LIMIT ?
+        """,
+        bindings,
+    ).fetchall()
+    columns = [
+        'identifier',
+        'group_identifier',
+        'sequence_index',
+        'timestamp',
+        'location',
+        'location_label',
+        'asset',
+        'amount',
+        'notes',
+        'type',
+        'subtype',
+        'extra_data',
+        'tx_ref',
+        'counterparty',
+        'address',
+    ]
+    rows = [dict(zip(columns, row, strict=True)) for row in raw_rows]
+    grouped: dict[str, list[Any]] = defaultdict(list)
+    for row in rows:
+        grouped[row['group_identifier']].append(row)
+
+    events: list[dict[str, Any]] = []
+    for group_rows in grouped.values():
+        if len(events) >= limit:
+            break
+        event = _normalize_group(group_rows)
+        event['exchange_id'] = location.serialize()
+        event['exchange_name'] = exchange_name or event.get('metadata', {}).get('location_label')
+        events.append(event)
+    return events
+
+
 def _evm_transaction_count(
         rotkehlchen: 'Rotkehlchen',
         blockchain: SupportedBlockchain,
@@ -477,6 +651,23 @@ def _item_after_timestamp(item: dict[str, Any], from_timestamp: Timestamp) -> bo
     return int(timestamp.timestamp()) >= from_timestamp
 
 
+def _exchange_location(exchange_id: str) -> Location:
+    normalized = exchange_id.strip().lower().replace('-', '_').replace(' ', '_')
+    aliases = {
+        'binance_us': 'binanceus',
+        'coinbase_pro': 'coinbasepro',
+        'crypto_com': 'cryptocom',
+    }
+    normalized = aliases.get(normalized, normalized)
+    for location in Location:
+        if location.serialize().lower().replace('-', '_') == normalized:
+            return location
+    try:
+        return Location[normalized.upper()]
+    except KeyError as exc:
+        raise ValueError(f'Unsupported exchange location {exchange_id}') from exc
+
+
 def _ok_result(result: Any, status_code: HTTPStatus = HTTPStatus.OK) -> dict[str, Any]:
     return {
         'result': result,
@@ -522,6 +713,7 @@ def _normalize_group(rows: list[Any]) -> dict[str, Any]:
         'legs': legs,
         'metadata': {
             'rotki_location': Location.deserialize_from_db(first['location']).serialize(),
+            'location_label': first['location_label'],
             'counterparty': first['counterparty'],
         },
         'raw': {

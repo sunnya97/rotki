@@ -180,6 +180,9 @@ from rotkehlchen.api.v1.wallet_resources import (
     PrepareTokenTransferResource,
 )
 from rotkehlchen.api.v1.beanapp_resources import (
+    BeanappExchangeEventsResource,
+    BeanappExchangeSyncResource,
+    BeanappExchangeSyncStatusResource,
     BeanappWalletEventsResource,
     BeanappWalletSyncResource,
     BeanappWalletSyncStatusResource,
@@ -201,6 +204,9 @@ URLS_V1: URLS = [
     ('/beanapp/v1/wallet-events', BeanappWalletEventsResource),
     ('/beanapp/v1/wallet-sync', BeanappWalletSyncResource),
     ('/beanapp/v1/wallet-sync/<string:job_id>', BeanappWalletSyncStatusResource),
+    ('/beanapp/v1/exchange-events', BeanappExchangeEventsResource),
+    ('/beanapp/v1/exchange-sync', BeanappExchangeSyncResource),
+    ('/beanapp/v1/exchange-sync/<string:job_id>', BeanappExchangeSyncStatusResource),
     ('/users', UsersResource),
     ('/watchers', WatchersResource),
     ('/users/<string:name>', UsersByNameResource),

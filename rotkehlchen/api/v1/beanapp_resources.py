@@ -9,6 +9,8 @@ from flask import Response, request
 from rotkehlchen.api.rest import make_response_from_dict
 from rotkehlchen.api.v1.common_resources import BaseMethodView
 from rotkehlchen.api.services.beanapp import (
+    BeanappExchangeEventsService,
+    BeanappExchangeRequest,
     BeanappWalletEventsService,
     BeanappWalletRequest,
     default_from_timestamp,
@@ -43,6 +45,21 @@ class BeanappAuthMixin:
         return BeanappWalletRequest(
             chain=str(body['chain']),
             address=str(body['address']),
+            label=body.get('label'),
+            limit=max(1, min(int(body.get('limit', 50)), 500)),
+            sync=bool(body.get('sync', True)),
+            from_timestamp=Timestamp(
+                int(from_timestamp) if from_timestamp is not None else default_from_timestamp(),
+            ),
+        )
+
+    @staticmethod
+    def _exchange_request_from_body() -> BeanappExchangeRequest:
+        body: dict[str, Any] = request.get_json(silent=True) or {}
+        from_timestamp = body.get('from_timestamp')
+        return BeanappExchangeRequest(
+            exchange_id=str(body['exchange_id']),
+            exchange_name=body.get('exchange_name'),
             label=body.get('label'),
             limit=max(1, min(int(body.get('limit', 50)), 500)),
             sync=bool(body.get('sync', True)),
@@ -110,4 +127,65 @@ class BeanappWalletSyncStatusResource(BeanappAuthMixin, BaseMethodView):
             return make_response_from_dict(auth_error)
         return make_response_from_dict(
             BeanappWalletEventsService(self.rest_api.rotkehlchen).wallet_sync_status(job_id),
+        )
+
+
+class BeanappExchangeEventsResource(BeanappAuthMixin, BaseMethodView):
+    def post(self) -> Response:
+        if (auth_error := self._auth_error()) is not None:
+            return make_response_from_dict(auth_error)
+
+        try:
+            exchange_request = self._exchange_request_from_body()
+        except (KeyError, TypeError, ValueError) as exc:
+            return make_response_from_dict({
+                'result': None,
+                'message': f'Invalid Beanapp exchange request: {exc!s}',
+                'status_code': HTTPStatus.BAD_REQUEST,
+            })
+
+        try:
+            return make_response_from_dict(
+                BeanappExchangeEventsService(self.rest_api.rotkehlchen).exchange_events(exchange_request),
+            )
+        except Exception as exc:
+            return make_response_from_dict({
+                'result': None,
+                'message': f'{type(exc).__name__}: {exc!s}',
+                'status_code': HTTPStatus.BAD_GATEWAY,
+            })
+
+
+class BeanappExchangeSyncResource(BeanappAuthMixin, BaseMethodView):
+    def post(self) -> Response:
+        if (auth_error := self._auth_error()) is not None:
+            return make_response_from_dict(auth_error)
+
+        try:
+            exchange_request = self._exchange_request_from_body()
+        except (KeyError, TypeError, ValueError) as exc:
+            return make_response_from_dict({
+                'result': None,
+                'message': f'Invalid Beanapp exchange request: {exc!s}',
+                'status_code': HTTPStatus.BAD_REQUEST,
+            })
+
+        try:
+            return make_response_from_dict(
+                BeanappExchangeEventsService(self.rest_api.rotkehlchen).start_exchange_sync(exchange_request),
+            )
+        except Exception as exc:
+            return make_response_from_dict({
+                'result': None,
+                'message': f'{type(exc).__name__}: {exc!s}',
+                'status_code': HTTPStatus.BAD_GATEWAY,
+            })
+
+
+class BeanappExchangeSyncStatusResource(BeanappAuthMixin, BaseMethodView):
+    def get(self, job_id: str) -> Response:
+        if (auth_error := self._auth_error()) is not None:
+            return make_response_from_dict(auth_error)
+        return make_response_from_dict(
+            BeanappExchangeEventsService(self.rest_api.rotkehlchen).exchange_sync_status(job_id),
         )
