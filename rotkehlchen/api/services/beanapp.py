@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
 import os
+import requests
 from uuid import uuid4
 from typing import TYPE_CHECKING, Any
 
@@ -16,10 +17,12 @@ from rotkehlchen.api.services.transactions import TransactionsService
 from rotkehlchen.assets.asset import Asset
 from rotkehlchen.chain.accounts import SingleBlockchainAccountData
 from rotkehlchen.chain.evm.types import EvmAccount
+from rotkehlchen.db.evmtx import DBEvmTx
 from rotkehlchen.db.filtering import EvmTransactionsFilterQuery
 from rotkehlchen.errors.asset import UnknownAsset, WrongAssetType
-from rotkehlchen.errors.misc import InputError, RemoteError, TagConstraintError
-from rotkehlchen.types import Location, SupportedBlockchain, Timestamp
+from rotkehlchen.errors.misc import AlreadyExists, InputError, RemoteError, TagConstraintError
+from rotkehlchen.errors.serialization import DeserializationError
+from rotkehlchen.types import Location, SupportedBlockchain, Timestamp, deserialize_evm_tx_hash
 from rotkehlchen.utils.misc import ts_now
 
 if TYPE_CHECKING:
@@ -39,6 +42,15 @@ CHAIN_TO_BLOCKCHAIN = {
     'binance_sc': SupportedBlockchain.BINANCE_SC,
     'gnosis': SupportedBlockchain.GNOSIS,
     'scroll': SupportedBlockchain.SCROLL,
+}
+
+
+BLOCKSCOUT_V2_BASE_URLS = {
+    SupportedBlockchain.BASE: 'https://base.blockscout.com',
+    SupportedBlockchain.OPTIMISM: 'https://optimism.blockscout.com',
+    SupportedBlockchain.ARBITRUM_ONE: 'https://arbitrum.blockscout.com',
+    SupportedBlockchain.POLYGON_POS: 'https://polygon.blockscout.com',
+    SupportedBlockchain.BINANCE_SC: 'https://bsc.blockscout.com',
 }
 
 
@@ -92,6 +104,7 @@ class BeanappWalletEventsService:
                 blockchain=blockchain,
                 address=address,
                 label=request.label,
+                limit=request.limit,
                 from_timestamp=request.from_timestamp,
             ))
 
@@ -135,6 +148,7 @@ class BeanappWalletEventsService:
                 blockchain=blockchain,
                 address=address,
                 label=request.label,
+                limit=request.limit,
                 from_timestamp=request.from_timestamp,
                 job=job,
             )
@@ -161,26 +175,58 @@ class BeanappWalletEventsService:
         blockchain: SupportedBlockchain,
         address: str,
         label: str | None,
+        limit: int,
         from_timestamp: Timestamp,
         job: BeanappSyncJob | None = None,
     ) -> list[str]:
         warnings: list[str] = []
         if from_timestamp > Timestamp(0):
             warnings.append(f'rotki sync limited to events since timestamp {from_timestamp}')
-        try:
-            self._ensure_account(blockchain=blockchain, address=address, label=label)
-            self.rotkehlchen.chains_aggregator.get_chain_manager(
-                blockchain=blockchain,
-            ).query_transactions(
-                addresses=[address],
-                from_timestamp=from_timestamp,
-                to_timestamp=Timestamp(ts_now()),
-            )
-        except (InputError, RemoteError, TagConstraintError, AttributeError) as exc:
-            warnings.append(f'transaction query: {type(exc).__name__}: {exc!s}')
+        self._ensure_account(blockchain=blockchain, address=address, label=label)
+        if blockchain in BLOCKSCOUT_V2_BASE_URLS:
+            warnings.append('rotki address-range scanner skipped; seeding wallet hashes')
+        else:
+            try:
+                self.rotkehlchen.chains_aggregator.get_chain_manager(
+                    blockchain=blockchain,
+                ).query_transactions(
+                    addresses=[address],
+                    from_timestamp=from_timestamp,
+                    to_timestamp=Timestamp(ts_now()),
+                )
+            except (InputError, RemoteError, TagConstraintError, AttributeError) as exc:
+                warnings.append(f'transaction query: {type(exc).__name__}: {exc!s}')
 
-        total_transactions = _evm_transaction_count(self.rotkehlchen, blockchain, address)
-        if total_transactions == 0:
+        tx_hashes = _evm_transaction_hashes(
+            rotkehlchen=self.rotkehlchen,
+            blockchain=blockchain,
+            address=address,
+            limit=max(limit * 4, limit),
+        )
+        if blockchain in BLOCKSCOUT_V2_BASE_URLS:
+            seed_hashes, seed_warnings = self._seed_evm_transactions_from_blockscout_v2(
+                blockchain=blockchain,
+                address=address,
+                limit=max(limit * 4, limit),
+                from_timestamp=from_timestamp,
+            )
+            warnings.extend(seed_warnings)
+            tx_hashes = _unique_tx_hashes([*seed_hashes, *tx_hashes])
+        elif len(tx_hashes) == 0:
+            seed_hashes, seed_warnings = self._seed_evm_transactions_from_blockscout_v2(
+                blockchain=blockchain,
+                address=address,
+                limit=max(limit * 4, limit),
+                from_timestamp=from_timestamp,
+            )
+            warnings.extend(seed_warnings)
+            tx_hashes = seed_hashes or _evm_transaction_hashes(
+                rotkehlchen=self.rotkehlchen,
+                blockchain=blockchain,
+                address=address,
+                limit=max(limit * 4, limit),
+            )
+        if len(tx_hashes) == 0:
             warnings.append(
                 f'rotki did not discover raw {blockchain.serialize()} transactions for this address',
             )
@@ -188,15 +234,87 @@ class BeanappWalletEventsService:
         if job is not None:
             job.progress = 'decoding wallet transactions'
         try:
-            response = TransactionsService(self.rotkehlchen).decode_transactions(
-                chain=blockchain,
-                force_redecode=False,
-            )
-            if response.get('message'):
-                warnings.append(f"decode: {response['message']}")
-        except (InputError, RemoteError, AttributeError) as exc:
+            warnings.append(f'rotki decoding {len(tx_hashes)} wallet transaction hash(es)')
+            if len(tx_hashes) != 0 and blockchain.is_evm():
+                self.rotkehlchen.chains_aggregator.get_chain_manager(
+                    blockchain=blockchain,
+                ).transactions_decoder.decode_transaction_hashes(
+                    ignore_cache=True,
+                    tx_hashes=tx_hashes,
+                )
+            else:
+                response = TransactionsService(self.rotkehlchen).decode_given_transactions(
+                    chain=blockchain,
+                    tx_refs=tx_hashes,
+                    delete_custom=False,
+                )
+                if response.get('message'):
+                    warnings.append(f"decode: {response['message']}")
+        except (DeserializationError, InputError, RemoteError, AttributeError) as exc:
             warnings.append(f'decode: {type(exc).__name__}: {exc!s}')
         return warnings
+
+    def _seed_evm_transactions_from_blockscout_v2(
+        self,
+        *,
+        blockchain: SupportedBlockchain,
+        address: str,
+        limit: int,
+        from_timestamp: Timestamp,
+    ) -> tuple[list[Any], list[str]]:
+        warnings: list[str] = []
+        if not blockchain.is_evm():
+            return [], warnings
+        base_url = BLOCKSCOUT_V2_BASE_URLS.get(blockchain)
+        if base_url is None:
+            return [], [f'blockscout v2 seed not configured for {blockchain.serialize()}']
+
+        chain_manager = self.rotkehlchen.chains_aggregator.get_chain_manager(blockchain=blockchain)
+        tx_hashes: list[Any] = []
+        next_page_params: dict[str, Any] | None = None
+        while len(tx_hashes) < limit:
+            try:
+                response = requests.get(
+                    f'{base_url}/api/v2/addresses/{address}/transactions',
+                    params=next_page_params or {},
+                    headers={'User-Agent': 'beanapp-rotki-sidecar/1.0'},
+                    timeout=30,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                items = payload.get('items') or []
+            except (requests.RequestException, ValueError, AttributeError) as exc:
+                return tx_hashes, [*warnings, f'blockscout v2 seed: {type(exc).__name__}: {exc!s}']
+
+            for item in items:
+                if len(tx_hashes) >= limit:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                if from_timestamp > Timestamp(0) and not _item_after_timestamp(item, from_timestamp):
+                    continue
+                raw_hash = str(item.get('hash') or '').strip()
+                if not raw_hash:
+                    continue
+                try:
+                    tx_hash = deserialize_evm_tx_hash(raw_hash)
+                    try:
+                        chain_manager.transactions.add_transaction_by_hash(
+                            tx_hash=tx_hash,
+                            associated_address=address,
+                        )
+                    except AlreadyExists:
+                        pass
+                    tx_hashes.append(tx_hash)
+                except (DeserializationError, InputError, RemoteError, KeyError) as exc:
+                    warnings.append(f'blockscout v2 seed {raw_hash}: {type(exc).__name__}: {exc!s}')
+
+            next_page_params = payload.get('next_page_params')
+            if not next_page_params:
+                break
+
+        warnings.append(f'blockscout v2 seeded {len(tx_hashes)} transaction hash(es)')
+        return tx_hashes, warnings
 
     def _events_for(
         self,
@@ -237,7 +355,7 @@ def _query_wallet_events(
     address: str,
     limit: int,
 ) -> list[dict[str, Any]]:
-    rows = cursor.execute(
+    raw_rows = cursor.execute(
         """
         SELECT
             H.identifier,
@@ -268,6 +386,24 @@ def _query_wallet_events(
         """,
         (location.serialize_for_db(), address, address, max(limit * 8, limit)),
     ).fetchall()
+    columns = [
+        'identifier',
+        'group_identifier',
+        'sequence_index',
+        'timestamp',
+        'location',
+        'location_label',
+        'asset',
+        'amount',
+        'notes',
+        'type',
+        'subtype',
+        'extra_data',
+        'tx_ref',
+        'counterparty',
+        'address',
+    ]
+    rows = [dict(zip(columns, row, strict=True)) for row in raw_rows]
     grouped: dict[str, list[Any]] = defaultdict(list)
     for row in rows:
         grouped[row['group_identifier']].append(row)
@@ -295,6 +431,50 @@ def _evm_transaction_count(
     with rotkehlchen.data.db.conn.read_ctx() as cursor:
         cursor.execute(query, bindings)
         return cursor.fetchone()[0]
+
+
+def _evm_transaction_hashes(
+        rotkehlchen: 'Rotkehlchen',
+        blockchain: SupportedBlockchain,
+        address: str,
+        limit: int,
+) -> list[Any]:
+    if not blockchain.is_evm():
+        return []
+    with rotkehlchen.data.db.conn.read_ctx() as cursor:
+        transactions = DBEvmTx(rotkehlchen.data.db).get_transactions(
+            cursor=cursor,
+            filter_=EvmTransactionsFilterQuery.make(
+                accounts=[EvmAccount(address=address)],
+                chain_id=blockchain.to_chain_id(),
+                limit=limit,
+                order_by_rules=[('timestamp', False)],
+            ),
+        )
+    return [transaction.tx_hash for transaction in transactions]
+
+
+def _unique_tx_hashes(tx_hashes: list[Any]) -> list[Any]:
+    seen: set[str] = set()
+    unique_hashes: list[Any] = []
+    for tx_hash in tx_hashes:
+        key = str(tx_hash)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_hashes.append(tx_hash)
+    return unique_hashes
+
+
+def _item_after_timestamp(item: dict[str, Any], from_timestamp: Timestamp) -> bool:
+    raw_timestamp = item.get('timestamp')
+    if not isinstance(raw_timestamp, str):
+        return True
+    try:
+        timestamp = datetime.fromisoformat(raw_timestamp.replace('Z', '+00:00'))
+    except ValueError:
+        return True
+    return int(timestamp.timestamp()) >= from_timestamp
 
 
 def _ok_result(result: Any, status_code: HTTPStatus = HTTPStatus.OK) -> dict[str, Any]:
@@ -337,10 +517,7 @@ def _normalize_group(rows: list[Any]) -> dict[str, Any]:
         'tx_hash': tx_hash,
         'chain': Location.deserialize_from_db(first['location']).serialize(),
         'event_type': event_type,
-        'occurred_at': datetime.fromtimestamp(
-            first['timestamp'],
-            tz=timezone.utc,
-        ).replace(microsecond=0).isoformat().replace('+00:00', 'Z'),
+        'occurred_at': _datetime_from_rotki_timestamp(first['timestamp']),
         'narration': first['notes'] or f'{event_type.replace("_", " ").title()} {tx_hash[:10]}',
         'legs': legs,
         'metadata': {
@@ -348,9 +525,19 @@ def _normalize_group(rows: list[Any]) -> dict[str, Any]:
             'counterparty': first['counterparty'],
         },
         'raw': {
-            'rows': [dict(row) for row in rows],
+            'rows': [_json_safe(row) for row in rows],
         },
     }
+
+
+def _datetime_from_rotki_timestamp(value: Any) -> str:
+    timestamp = int(value)
+    if timestamp > 10_000_000_000:
+        timestamp //= 1000
+    return datetime.fromtimestamp(
+        timestamp,
+        tz=timezone.utc,
+    ).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
 
 
 def _normalize_leg(row: Any, index: int) -> dict[str, Any] | None:
@@ -369,6 +556,16 @@ def _normalize_leg(row: Any, index: int) -> dict[str, Any] | None:
         'chain': Location.deserialize_from_db(row['location']).serialize(),
         'sort_order': index,
     }
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return '0x' + hexlify(value).decode('ascii')
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def _role(event_type: str, event_subtype: str) -> str | None:
